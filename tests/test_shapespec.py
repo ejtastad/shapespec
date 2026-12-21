@@ -73,7 +73,34 @@ def test_spec_reports_what_is_wrong():
     s = spec.load("size=[20,20,8]; holes=1; ring=[{r=9, z=2.5, gaps=24}]")
     bad = {c.name: c for c in spec.check(s, star(12, 10, 7, 5)) if not c.ok}
     assert set(bad) == {"size", "holes", "ring r=9 z=2.5 gaps"}
-    assert bad["ring r=9 z=2.5 gaps"].line() == "FAIL ring r=9 z=2.5 gaps: 12 (want 24)"
+    assert bad["ring r=9 z=2.5 gaps"].line().startswith("FAIL ring r=9 z=2.5 gaps: 12 (want 24); ")
+    assert "of the circle solid" in bad["ring r=9 z=2.5 gaps"].line()
+
+
+def test_failures_say_where():
+    t = box(20, 20, 10)
+    lines = [c.line() for c in spec.check(spec.load("solid=[[0,0,-1], [0,0,12]]; empty=[[9.8,0,5], [0,0,5]]"), t) if not c.ok]
+    assert lines == [
+        "FAIL solid at (0, 0, -1): empty (want solid); below the part, whose Z is 0 to 10",
+        "FAIL solid at (0, 0, 12): empty (want solid); above the part, whose Z is 0 to 10",
+        "FAIL empty at (9.8, 0, 5): solid (want empty); 0.2 mm from the surface (near the surface: check the point)",
+        "FAIL empty at (0, 0, 5): solid (want empty); 5 mm from the surface",
+    ]
+    ring = spec.check(spec.load("ring=[{r=9, z=2, gaps=1}]"), star(3, 10, 5, 4))[-1]
+    assert "gaps at 60°, 180°, 300°" in ring.line()
+    stack = np.concatenate([box(4, 4, 2, at=(0, 0, z)) for z in (0, 4, 8)])
+    line = spec.check(spec.load("line=[{from=[0,0,-1], to=[0,0,11], runs=2}]"), stack)[-1]
+    assert line.line().endswith("solid from the start at 1–3, 5–7, 9–11 mm")
+    on_edge = spec.check(spec.load("ring=[{r=10, z=2, gaps=12}]"), prism(circle(10, 360), 0, 4))[-1]
+    assert "runs along the part's outline" in on_edge.line()
+
+
+def test_surface_distance():
+    t = box(20, 20, 10)
+    assert geometry.surface_distance(t, [0, 0, 5]) == pytest.approx(5)
+    assert geometry.surface_distance(t, [13, 0, 5]) == pytest.approx(3)
+    assert geometry.surface_distance(t, [13, 14, 5]) == pytest.approx(5)  # nearest an edge
+    assert geometry.surface_distance(t, [13, 14, 13]) == pytest.approx(math.sqrt(9 + 16 + 9))  # a corner
 
 
 def test_spec_box_anchor():

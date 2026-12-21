@@ -34,6 +34,9 @@ between entries. Every key is optional; mm, Z up.
   anchor = "box"                       place points and rings from the part's box: X, Y from its
                                        centre, Z from its bottom
   watertight = false                   don't require a closed surface
+tips: put test points mid-feature, 1 mm or more from any surface (a failed point says how far
+  it is); when the part builds on an input file, run shapespec on that file first, since its
+  holes count too; a check that fails on a correct-looking part may be a wrong spec.
 example: shapespec gear.scad -s 'size=[52,52,8]; holes=1; ring=[{r=24,z=4,gaps=24}]' --look
 """
 

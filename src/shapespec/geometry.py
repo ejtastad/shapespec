@@ -114,6 +114,37 @@ def inside(tris: np.ndarray, points: np.ndarray) -> np.ndarray:
     return out
 
 
+def surface_distance(tris: np.ndarray, point) -> float:
+    """Distance from a point to the nearest point of the surface (exact, per triangle)."""
+    p = np.asarray(point, float)
+    a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
+    ab, ac, ap, bp, cp = b - a, c - a, p - a, p - b, p - c
+    d1, d2 = np.einsum("ij,ij->i", ab, ap), np.einsum("ij,ij->i", ac, ap)
+    d3, d4 = np.einsum("ij,ij->i", ab, bp), np.einsum("ij,ij->i", ac, bp)
+    d5, d6 = np.einsum("ij,ij->i", ab, cp), np.einsum("ij,ij->i", ac, cp)
+    va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_ab = d1 / (d1 - d3)
+        t_ac = d2 / (d2 - d6)
+        t_bc = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        den = va + vb + vc
+        v, w = vb / den, vc / den
+    regions = [
+        (d1 <= 0) & (d2 <= 0),
+        (d3 >= 0) & (d4 <= d3),
+        (vc <= 0) & (d1 >= 0) & (d3 <= 0),
+        (d6 >= 0) & (d5 <= d6),
+        (vb <= 0) & (d2 >= 0) & (d6 <= 0),
+        (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0),
+    ]
+    choices = [a, b, a + t_ab[:, None] * ab, c, a + t_ac[:, None] * ac, b + t_bc[:, None] * (c - b)]
+    closest = a + v[:, None] * ab + w[:, None] * ac
+    for cond, ch in zip(reversed(regions), reversed(choices)):
+        closest = np.where(cond[:, None], ch, closest)
+    d = np.linalg.norm(closest - p, axis=1)
+    return float(np.nanmin(d))
+
+
 def slice_segments(tris: np.ndarray, z: float) -> np.ndarray:
     """The cross-section at height z, as 2D segments (n, 2, 2)."""
     z = z + 1e-7  # off any vertex height
@@ -147,6 +178,27 @@ def inside_2d(segs: np.ndarray, points: np.ndarray) -> np.ndarray:
     return (np.sum(straddle & (x > px), axis=1) % 2) == 1
 
 
+def outline_distance(segs: np.ndarray, pts: np.ndarray, chunk: int = 64) -> np.ndarray:
+    """Distance from each 2D point to the nearest cross-section segment."""
+    if len(segs) == 0:
+        return np.full(len(pts), np.inf)
+    a, ab = segs[:, 0], segs[:, 1] - segs[:, 0]
+    ll = np.einsum("ij,ij->i", ab, ab)
+    out = np.empty(len(pts))
+    for k in range(0, len(pts), chunk):
+        p = pts[k : k + chunk, None, :]
+        t = np.clip(np.einsum("pij,ij->pi", p - a, ab) / np.where(ll > 0, ll, 1), 0, 1)
+        out[k : k + chunk] = np.linalg.norm(a + t[..., None] * ab - p, axis=2).min(axis=1)
+    return out
+
+
+def ring_on_outline(tris: np.ndarray, centre, r: float, z: float, n: int = 720, near: float = 0.05) -> float:
+    """The share of a ring within `near` mm of the part's outline at that height."""
+    a = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    pts = np.stack([centre[0] + r * np.cos(a), centre[1] + r * np.sin(a)], axis=1)
+    return float(np.mean(outline_distance(slice_segments(tris, z), pts) < near))
+
+
 def ring(tris: np.ndarray, centre: tuple[float, float], r: float, z: float, n: int = 720) -> np.ndarray:
     """Solid or empty at n points around a horizontal circle."""
     a = np.linspace(0, 2 * np.pi, n, endpoint=False)
@@ -161,7 +213,32 @@ def count_gaps(solid: np.ndarray) -> int | None:
     return int(np.sum(~solid & np.roll(solid, 1)))
 
 
+def gap_angles(solid: np.ndarray) -> list[tuple[float, float]]:
+    """Each empty stretch around a ring: its middle and its width, in degrees from +X
+    (counter-clockwise)."""
+    n = len(solid)
+    if solid.all() or not solid.any():
+        return []
+    start = int(np.argmax(solid & ~np.roll(solid, -1))) + 1  # just after a solid stretch ends
+    s = np.roll(solid, -start)
+    out, i = [], 0
+    while i < n:
+        if not s[i]:
+            j = i
+            while j < n and not s[j]:
+                j += 1
+            out.append((round(((start + (i + j - 1) / 2) % n) * 360 / n, 1), (j - i) * 360 / n))
+            i = j
+        else:
+            i += 1
+    return out
+
+
 def line_runs(tris: np.ndarray, start, end, min_run: float = 0.2) -> int:
+    return len(line_stretches(tris, start, end, min_run))
+
+
+def line_stretches(tris: np.ndarray, start, end, min_run: float = 0.2) -> list[tuple[float, float]]:
     """Solid stretches along a segment.
 
     The segment is cut where it crosses the surface, each piece is classified at its middle,
@@ -186,7 +263,14 @@ def line_runs(tris: np.ndarray, start, end, min_run: float = 0.2) -> int:
     long_enough = (hi - lo) * length >= min_run
     lo, hi = lo[long_enough], hi[long_enough]
     if not len(lo):
-        return 0
-    mids = start + ((lo + hi) / 2)[:, None] * d
-    solid = inside(tris, mids)
-    return int(solid[0]) + int(np.sum(solid[1:] & ~solid[:-1]))
+        return []
+    solid = inside(tris, start + ((lo + hi) / 2)[:, None] * d)
+    out: list[tuple[float, float]] = []
+    for a, b, sl in zip(lo * length, hi * length, solid):
+        if not sl:
+            continue
+        if out and abs(out[-1][1] - a) < 1e-9:
+            out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    return out

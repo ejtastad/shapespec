@@ -46,9 +46,12 @@ class Check:
     ok: bool
     got: Any
     want: Any
+    note: str = ""  # where, for a failure: how far from the surface, which angles, which stretches
 
     def line(self) -> str:
-        return f"{'ok  ' if self.ok else 'FAIL'} {self.name}: {fmt(self.got)}" + ("" if self.ok else f" (want {fmt(self.want)})")
+        if self.ok:
+            return f"ok   {self.name}: {fmt(self.got)}"
+        return f"FAIL {self.name}: {fmt(self.got)} (want {fmt(self.want)})" + (f"; {self.note}" if self.note else "")
 
 
 def fmt(x) -> str:
@@ -150,25 +153,60 @@ def check(spec: dict, tris: np.ndarray, m: geometry.Measure | None = None) -> li
         if pts:
             got = geometry.inside(tris, np.array(pts) + origin)
             for p, g in zip(pts, got):
-                out.append(Check(f"{key} at {fmt_point(p)}", bool(g) == want_inside, "solid" if g else "empty",
-                                 "solid" if want_inside else "empty"))
+                ok = bool(g) == want_inside
+                out.append(Check(f"{key} at {fmt_point(p)}", ok, "solid" if g else "empty",
+                                 "solid" if want_inside else "empty", "" if ok else _where(tris, m, np.array(p) + origin)))
 
     for r in spec.get("ring", []):
         rad, z = number(r["r"]), number(r["z"])
         centre = (origin[0], origin[1]) if box else tuple(number(c) for c in r.get("centre", [0, 0]))
-        gaps = geometry.count_gaps(geometry.ring(tris, centre, rad, z + origin[2]))
-        out.append(Check(f"ring r={fmt(rad)} z={fmt(z)} gaps", gaps == int(r["gaps"]),
-                         "all empty" if gaps is None else gaps, int(r["gaps"])))
+        solid = geometry.ring(tris, centre, rad, z + origin[2])
+        gaps = geometry.count_gaps(solid)
+        ok = gaps == int(r["gaps"])
+        note = ""
+        if not ok and gaps is not None:
+            ang = geometry.gap_angles(solid)
+            share = solid.mean()
+            note = f"{'over 99' if 0.99 < share < 1 else f'{share:.0%}'.rstrip('%')}% of the circle solid"
+            if 0 < len(ang) <= 8:
+                note += ", gaps at " + ", ".join(f"{a:g}°" for a, _ in ang)
+            along = geometry.ring_on_outline(tris, centre, rad, z + origin[2])
+            if along > 0.2:
+                note += (f"; {along:.0%} of the circle runs along the part's outline (within 0.05 mm), so "
+                         "the ring itself may be misplaced: check r and z")
+            elif ang and max(w for _, w in ang) <= 1.0:
+                note += "; every gap is under 1° wide, so the circle may only graze edges: check r and z"
+        elif not ok:
+            note = "the circle misses the part at that height"
+        out.append(Check(f"ring r={fmt(rad)} z={fmt(z)} gaps", ok, "all empty" if gaps is None else gaps,
+                         int(r["gaps"]), note))
 
     for ln in spec.get("line", []):
         a = np.array([number(c) for c in ln["from"]]) + origin
         b = np.array([number(c) for c in ln["to"]]) + origin
-        runs = geometry.line_runs(tris, a, b)
+        stretches = geometry.line_stretches(tris, a, b)
+        runs = len(stretches)
         want = ln["runs"]
         lo, hi = (want, want) if isinstance(want, int) else (int(want[0]), int(want[1]))
-        out.append(Check(f"line {fmt_point(ln['from'])} to {fmt_point(ln['to'])} solid runs", lo <= runs <= hi, runs,
-                         lo if lo == hi else f"{lo} to {hi}"))
+        ok = lo <= runs <= hi
+        note = ""
+        if not ok and 0 < runs <= 10:
+            note = "solid from the start at " + ", ".join(f"{fmt(round(x, 2))}–{fmt(round(y, 2))}" for x, y in stretches) + " mm"
+        out.append(Check(f"line {fmt_point(ln['from'])} to {fmt_point(ln['to'])} solid runs", ok, runs,
+                         lo if lo == hi else f"{lo} to {hi}", note))
     return out
+
+
+def _where(tris: np.ndarray, m: geometry.Measure, p: np.ndarray) -> str:
+    """Where a probe point is: outside the part's box, or how far from the surface."""
+    side = [("left of", "right of"), ("in front of", "behind"), ("below", "above")]
+    for k in range(3):
+        if p[k] < m.lo[k] - 1e-6 or p[k] > m.hi[k] + 1e-6:
+            axis = "XYZ"[k]
+            return (f"{side[k][0 if p[k] < m.lo[k] else 1]} the part, whose {axis} is "
+                    f"{fmt(float(m.lo[k]))} to {fmt(float(m.hi[k]))}")
+    d = geometry.surface_distance(tris, p)
+    return f"{fmt(round(d, 2))} mm from the surface" + (" (near the surface: check the point)" if d < 0.5 else "")
 
 
 def fmt_point(p) -> str:

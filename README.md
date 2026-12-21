@@ -20,6 +20,8 @@ FAIL ring r=24 z=4 gaps: 0 (want 24)
 ```
 
 That gear has no teeth. Its size is right, so a check of size or validity alone passes it.
+A failed check says where: how far a test point is from the surface or that it lies outside
+the part, which angles around a ring are empty, and which stretches along a line are solid.
 
 ## Why
 
@@ -87,8 +89,10 @@ Paste this into an agent's instructions (CLAUDE.md, a skill, a system prompt):
 > modelling, turn the request into a spec covering every feature it names: overall size,
 > holes, pieces, points that must be solid or empty, counts of teeth or slots around a
 > circle, coils or ribs along a line. Run `shapespec model.scad -o part.stl -s '<spec>'` and fix
-> the model until no check fails. Use `--look` and view the PNG only when the shape is
-> unclear from the text. `shapespec --help` lists the spec keys.
+> the model until no check fails. Put test points in the middle of features, 1 mm or more from
+> any surface; when the part builds on an input file, run `shapespec` on that file first, since
+> its holes count too. Use `--look` and view the PNG only when the shape is unclear from the
+> text. `shapespec --help` lists the spec keys.
 
 ## How it measures
 

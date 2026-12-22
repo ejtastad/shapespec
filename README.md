@@ -2,6 +2,16 @@
 
 Build, check and preview 3D parts in few tokens, for AI agents that model with code.
 
+> **No longer developed (December 2026).** It works, and its tests pass, but it did not do what it
+> was built for. In a second benchmark, agents modelled the same parts with and without shapespec.
+> Claude Sonnet got all 116 parts right either way and cost 7 to 34 % more with it. Claude Haiku got
+> 94 of 114 right with it and 95 of 115 without. A plain shell with OpenSCAD or build123d is enough.
+>
+> One reason: the agent writes the spec, so a feature it overlooks is missing from the spec
+> too, and the part passes. On one part rebuilt from a noisy scan, the agents that got it right had
+> compared their part with the scan itself; most of those using shapespec stopped once their own
+> spec passed. If you build something like this, compare with the source file where there is one.
+
 An agent writes OpenSCAD or build123d code, and shapespec does three things with it:
 
 - **builds** it to an STL and returns errors in a few lines
@@ -25,7 +35,7 @@ the part, which angles around a ring are empty, and which stretches along a line
 
 ## Why
 
-A benchmark of 660 agent runs (Claude Sonnet and Haiku through Claude Code, 22 parts, five
+A first benchmark of 660 agent runs (Claude Sonnet and Haiku through Claude Code, 22 parts, five
 tool setups, every part graded automatically) found:
 
 - A plain shell with a CAD program was the cheapest setup, and as accurate as the CAD MCP
@@ -104,7 +114,10 @@ Paste this into an agent's instructions (CLAUDE.md, a skill, a system prompt):
 - **Lines:** split where they cross the surface, and each stretch is classed at its middle.
   Stretches under 0.2 mm, where a line grazes a face, are ignored.
 
-Previews are orthographic, with outlines at silhouettes, folds and depth jumps.
+Previews are orthographic and drawn by a scanline rasterizer. Shading and outlines (at the
+part's edge, where its depth jumps, and where its surface folds by about 35° or more) are worked
+out from the rendered depth rather than from the triangles, so a finely tessellated twist or loft
+looks smooth. An 835,000-triangle part takes about a second for four views.
 
 ## License
 
@@ -118,4 +131,4 @@ pip install '.[test]' && pytest
 
 `tools/regrade_bench.py` grades the saved parts of that benchmark with shapespec and lists any
 verdict that differs from the benchmark's own grader; on its 659 parts, none did. The benchmark
-itself is not published yet.
+itself is not published.

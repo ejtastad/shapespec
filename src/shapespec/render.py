@@ -1,9 +1,11 @@
 """Small previews: a grid of shaded views drawn in software, with numpy only (no GPU, no
 OpenGL, no display), saved as PNG.
 
-Each view is an orthographic projection. All views in a grid share one scale, so sizes can be
-compared between them. Edges and folds are outlined, so holes and features stay readable at
-small sizes; a 2 × 2 grid of 256-pixel views is about 350 tokens for a model to look at.
+Each view is an orthographic projection, rasterized by scanlines. All views in a grid share one
+scale, so sizes can be compared between them. Shading and outlines come from the rendered depth,
+not from the triangles, so tessellation finer than a pixel does not show, while edges, folds and
+depth jumps are outlined and holes stay readable at small sizes. A 2 × 2 grid of 256-pixel views
+is about 350 tokens for a model to look at.
 """
 from __future__ import annotations
 
@@ -42,42 +44,94 @@ def _basis(view: str):
     return right, np.cross(right, d), d
 
 
-def _rasterize(p2: np.ndarray, z: np.ndarray, size: int, chunk: int = 3_000_000):
-    """Nearest triangle and its depth at every pixel, by sampling each triangle densely enough
-    that no pixel inside it is missed (spacing under half a pixel)."""
+def _rasterize(p2: np.ndarray, z: np.ndarray, size: int, chunk: int = 2_000_000):
+    """Nearest triangle and its depth at the centre of every pixel, by scanlines: each triangle
+    is cut into pixel rows and each row into the pixels whose centres it covers. A triangle
+    thinner than a pixel still marks the pixel nearest its middle, so thin parts stay visible."""
     zbuf = np.full(size * size, np.inf)
     ids = np.full(size * size, -1, np.int64)
-    edge = np.linalg.norm(p2[:, [1, 2, 0]] - p2, axis=2).max(axis=1)
-    n = np.clip(np.ceil(2 * edge), 1, 4 * size).astype(int)
-    bucket = 2 ** np.ceil(np.log2(n)).astype(int)
-    for nb in np.unique(bucket):
-        sel = np.flatnonzero(bucket == nb)
-        i, j = np.meshgrid(np.arange(nb + 1), np.arange(nb + 1), indexing="ij")
-        keep = (i + j) <= nb
-        u, v = i[keep] / nb, j[keep] / nb
-        w = 1 - u - v
-        per = max(1, chunk // len(u))
-        for s in range(0, len(sel), per):
-            t = sel[s : s + per]
-            a, b, c = p2[t, 0], p2[t, 1], p2[t, 2]
-            px = a[:, None, :] * u[None, :, None] + b[:, None, :] * v[None, :, None] + c[:, None, :] * w[None, :, None]
-            pz = z[t, 0][:, None] * u + z[t, 1][:, None] * v + z[t, 2][:, None] * w
-            x = np.floor(px[..., 0]).astype(np.int64).ravel()
-            y = np.floor(px[..., 1]).astype(np.int64).ravel()
-            pz = pz.ravel()
-            tid = np.repeat(t, len(u))
-            ok = (x >= 0) & (x < size) & (y >= 0) & (y < size)
-            flat, pz, tid = (y * size + x)[ok], pz[ok], tid[ok]
-            if not len(flat):
-                continue
-            order = np.lexsort((pz, flat))
-            flat, pz, tid = flat[order], pz[order], tid[order]
-            first = np.r_[True, flat[1:] != flat[:-1]]
-            flat, pz, tid = flat[first], pz[first], tid[first]
-            nearer = pz < zbuf[flat]
-            zbuf[flat[nearer]] = pz[nearer]
-            ids[flat[nearer]] = tid[nearer]
+    x, y = p2[..., 0], p2[..., 1]
+
+    # Depth as a plane over the screen: z = a·x + b·y + c (a triangle seen edge-on uses its mean).
+    e1, e2 = p2[:, 1] - p2[:, 0], p2[:, 2] - p2[:, 0]
+    d1, d2 = z[:, 1] - z[:, 0], z[:, 2] - z[:, 0]
+    det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    flat = np.abs(det) > 1e-9
+    safe = np.where(flat, det, 1.0)
+    pa = np.where(flat, (d1 * e2[:, 1] - d2 * e1[:, 1]) / safe, 0.0)
+    pb = np.where(flat, (e1[:, 0] * d2 - e2[:, 0] * d1) / safe, 0.0)
+    pc = np.where(flat, z[:, 0] - pa * x[:, 0] - pb * y[:, 0], z.mean(axis=1))
+
+    r0 = np.ceil(y.min(axis=1) - 0.5).astype(np.int64)
+    r1 = np.floor(y.max(axis=1) - 0.5).astype(np.int64)
+    thin = r1 < r0  # between two row centres: use the row through its middle
+    mid = np.floor(y.mean(axis=1)).astype(np.int64)
+    r0, r1 = np.where(thin, mid, r0), np.where(thin, mid, r1)
+    r0, r1 = np.maximum(r0, 0), np.minimum(r1, size - 1)
+    rows = np.maximum(r1 - r0 + 1, 0)
+    keep = rows > 0
+    tri_all = np.flatnonzero(keep)
+    rows = rows[keep]
+
+    for start in range(0, len(tri_all), 50_000):
+        tri = tri_all[start : start + 50_000]
+        n = rows[start : start + 50_000]
+        t = np.repeat(tri, n)
+        row = r0[t] + np.arange(len(t)) - np.repeat(np.cumsum(n) - n, n)
+        yc = row + 0.5
+        lo = np.full(len(t), np.inf)
+        hi = np.full(len(t), -np.inf)
+        for i, j in ((0, 1), (1, 2), (2, 0)):
+            ya, yb, xa, xb = y[t, i], y[t, j], x[t, i], x[t, j]
+            cross = (np.minimum(ya, yb) <= yc) & (yc <= np.maximum(ya, yb)) & (ya != yb)
+            xi = xa + (yc - ya) * (xb - xa) / np.where(ya != yb, yb - ya, 1.0)
+            lo = np.where(cross, np.minimum(lo, xi), lo)
+            hi = np.where(cross, np.maximum(hi, xi), hi)
+        none = lo > hi  # the row centre misses the triangle (it is thinner than a pixel)
+        cx = x[t].mean(axis=1)
+        lo, hi = np.where(none, cx, lo), np.where(none, cx, hi)
+        c0 = np.ceil(lo - 0.5).astype(np.int64)
+        c1 = np.floor(hi - 0.5).astype(np.int64)
+        narrow = c1 < c0
+        c0 = np.where(narrow, np.floor((lo + hi) / 2).astype(np.int64), c0)
+        c1 = np.where(narrow, c0, c1)
+        c0, c1 = np.maximum(c0, 0), np.minimum(c1, size - 1)
+        m = np.maximum(c1 - c0 + 1, 0)
+        step = max(1, chunk // max(1, int(np.ceil(m.mean())))) if len(m) else 1
+        for s0 in range(0, len(t), step):
+            tt, rr, cc0, mm = t[s0 : s0 + step], row[s0 : s0 + step], c0[s0 : s0 + step], m[s0 : s0 + step]
+            tp = np.repeat(tt, mm)
+            col = np.repeat(cc0, mm) + np.arange(len(tp)) - np.repeat(np.cumsum(mm) - mm, mm)
+            rp = np.repeat(rr, mm)
+            depth = pa[tp] * (col + 0.5) + pb[tp] * (rp + 0.5) + pc[tp]
+            flat_i = rp * size + col
+            order = np.lexsort((depth, flat_i))
+            flat_i, depth, tp = flat_i[order], depth[order], tp[order]
+            first = np.r_[True, flat_i[1:] != flat_i[:-1]]
+            flat_i, depth, tp = flat_i[first], depth[first], tp[first]
+            nearer = depth < zbuf[flat_i]
+            zbuf[flat_i[nearer]] = depth[nearer]
+            ids[flat_i[nearer]] = tp[nearer]
     return zbuf.reshape(size, size), ids.reshape(size, size)
+
+
+def _slopes(z: np.ndarray, hit: np.ndarray):
+    """Depth change per pixel along x and along y, as (from whichever neighbour changes least, so
+    never across a jump; from the neighbour before; from the neighbour after)."""
+    out = []
+    for axis in (1, 0):
+        zz = np.where(hit, z, np.nan)
+        fwd = np.full_like(zz, np.nan)
+        bwd = np.full_like(zz, np.nan)
+        if axis == 1:
+            fwd[:, :-1] = zz[:, 1:] - zz[:, :-1]
+            bwd[:, 1:] = zz[:, 1:] - zz[:, :-1]
+        else:
+            fwd[:-1] = zz[1:] - zz[:-1]
+            bwd[1:] = zz[1:] - zz[:-1]
+        pick = np.nan_to_num(np.where(np.isnan(fwd) | (~np.isnan(bwd) & (np.abs(bwd) < np.abs(fwd))), bwd, fwd), nan=0.0)
+        out.append((pick, np.where(np.isnan(bwd), pick, bwd), np.where(np.isnan(fwd), pick, fwd)))
+    return out
 
 
 def view_image(tris: np.ndarray, view: str, size: int, scale: float, centre: np.ndarray) -> np.ndarray:
@@ -87,34 +141,43 @@ def view_image(tris: np.ndarray, view: str, size: int, scale: float, centre: np.
     p2 = np.stack([(sx - cx) * scale + size / 2, size / 2 - (sy - cy) * scale], axis=-1)
     zbuf, ids = _rasterize(p2, sz, size)
 
-    normals = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
-    length = np.linalg.norm(normals, axis=1, keepdims=True)
-    normals = np.divide(normals, length, out=np.zeros_like(normals), where=length > 0)
-    light = -0.55 * d + 0.6 * up - 0.35 * right
-    light /= np.linalg.norm(light)
-    shade = 0.35 + 0.65 * np.abs(normals @ light)
-
     hit = ids >= 0
+    # Normals and outlines come from the picture rather than the mesh, so creases finer than a
+    # pixel (the thin triangle pairs of a twisted or lofted surface) neither shade nor outline.
+    zc = zbuf * scale  # depth in pixels, at each pixel's centre
+    zc = np.where(hit, zc, 0.0)
+    (gx, gx_before, gx_after), (gy, gy_before, gy_after) = _slopes(zc, hit)
+
+    def normals(sx, sy):  # screen frame: right, down, away from the viewer
+        v = np.stack([-sx, -sy, np.ones_like(sx)], axis=-1)
+        return v / np.linalg.norm(v, axis=-1, keepdims=True)
+
+    n = normals(gx, gy)
+    light = np.array([-0.35, -0.6, -0.55])  # from the upper left, toward the viewer
+    light /= np.linalg.norm(light)
+    shade = 0.35 + 0.65 * np.abs(n @ light)
+
     img = np.empty((size, size, 3), np.uint8)
     img[:] = BACKGROUND
-    img[hit] = np.clip(PART[None, :] * shade[ids[hit]][:, None], 0, 255).astype(np.uint8)
+    img[hit] = np.clip(PART[None, :] * shade[hit][:, None], 0, 255).astype(np.uint8)
 
-    # Outlines: where the nearest triangle changes and the surface folds, jumps in depth, or ends.
-    span = float(sz.max() - sz.min()) or 1.0
+    # Outlines: where the part ends, where its depth jumps, and where it folds by about 35° or more.
     edge = np.zeros((size, size), bool)
-    for dy, dx in ((0, 1), (1, 0)):
-        a = ids[: size - dy, : size - dx]
-        b = ids[dy:, dx:]
-        za, zb = zbuf[: size - dy, : size - dx], zbuf[dy:, dx:]
-        boundary = (a >= 0) != (b >= 0)
-        both = (a >= 0) & (b >= 0) & (a != b)
-        fold = np.zeros_like(both)
-        if both.any():
-            cos = np.einsum("ij,ij->i", normals[a[both]], normals[b[both]])
-            fold[both] = (np.abs(cos) < 0.85) | (np.abs(za[both] - zb[both]) > 0.02 * span)
-        e = boundary | fold
-        edge[: size - dy, : size - dx] |= e & (a >= 0)
-        edge[dy:, dx:] |= e & (b >= 0)
+    # A fold is judged from each side's own slope across the boundary between two pixels: the
+    # pixel before it looks back, the pixel after it looks ahead.
+    before_x, after_x = normals(gx_before, gy), normals(gx_after, gy)
+    before_y, after_y = normals(gx, gy_before), normals(gx, gy_after)
+    for dy, dx, g, nbefore, nafter in ((0, 1, gx, before_x, after_x), (1, 0, gy, before_y, after_y)):
+        ha, hb = hit[: size - dy, : size - dx], hit[dy:, dx:]
+        za, zb = zc[: size - dy, : size - dx], zc[dy:, dx:]
+        both = ha & hb
+        jump = np.abs(za - zb) > 2.5 + 2 * np.maximum(np.abs(g[: size - dy, : size - dx]), np.abs(g[dy:, dx:]))
+        na, nb = nbefore[: size - dy, : size - dx], nafter[dy:, dx:]
+        facing = np.minimum(np.abs(na[..., 2]), np.abs(nb[..., 2])) > 0.3  # not turning edge-on
+        fold = (np.einsum("ijk,ijk->ij", na, nb) < 0.82) & facing & ~jump
+        e = (ha != hb) | (both & (jump | fold))
+        edge[: size - dy, : size - dx] |= e & ha
+        edge[dy:, dx:] |= e & hb
     img[edge] = EDGE
     return img
 

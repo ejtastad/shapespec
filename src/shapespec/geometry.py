@@ -137,8 +137,9 @@ def surface_distance(tris: np.ndarray, point) -> float:
         (vb <= 0) & (d2 >= 0) & (d6 <= 0),
         (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0),
     ]
-    choices = [a, b, a + t_ab[:, None] * ab, c, a + t_ac[:, None] * ac, b + t_bc[:, None] * (c - b)]
-    closest = a + v[:, None] * ab + w[:, None] * ac
+    with np.errstate(invalid="ignore"):  # a zero-area triangle gives nan here; nanmin below skips it
+        choices = [a, b, a + t_ab[:, None] * ab, c, a + t_ac[:, None] * ac, b + t_bc[:, None] * (c - b)]
+        closest = a + v[:, None] * ab + w[:, None] * ac
     for cond, ch in zip(reversed(regions), reversed(choices)):
         closest = np.where(cond[:, None], ch, closest)
     d = np.linalg.norm(closest - p, axis=1)

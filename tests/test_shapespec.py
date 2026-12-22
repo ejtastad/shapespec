@@ -103,6 +103,16 @@ def test_surface_distance():
     assert geometry.surface_distance(t, [13, 14, 13]) == pytest.approx(math.sqrt(9 + 16 + 9))  # a corner
 
 
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("sliver, point, distance", [
+    ([[0.8, 0.7, -0.8], [0.9, 0.7, -1.6], [1.1, 0.7, -3.2]], [-0.7, 0.7, 1.9], 1.9),
+    ([[-0.2, -0.3, 0.4], [-0.4, -0.3, 0.5], [-0.6, -0.3, 0.6]], [1.6, -0.4, -1.3], 1.3),
+])
+def test_surface_distance_with_zero_area_triangles(sliver, point, distance):
+    t = np.concatenate([box(10, 20, 30), [sliver]])
+    assert geometry.surface_distance(t, point) == pytest.approx(distance)
+
+
 def test_spec_box_anchor():
     t = box(10, 10, 10, at=(100, 50, 20))
     s = spec.load('anchor="box"; solid=[[0,0,5]]; empty=[[0,0,11]]')
@@ -202,3 +212,16 @@ def test_python_model_with_relative_path(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     assert cli.main(["src/m.py", "-o", "out/p.stl", "-s", "size=[10,10,10]"]) == 0
     assert (tmp_path / "out" / "p.stl").exists()
+
+
+def test_fine_facets_do_not_outline_but_real_edges_do():
+    def inner_outline_pixels(t):  # outline pixels at least 4 pixels inside the part's silhouette
+        img = render.view_image(t, "iso", 200, 6.0, np.array([0, 0, 5.0]))
+        inside = ~(img == render.BACKGROUND).all(axis=2)
+        for _ in range(4):
+            inside = inside & np.roll(inside, 1, 0) & np.roll(inside, -1, 0) & np.roll(inside, 1, 1) & np.roll(inside, -1, 1)
+        return int(((img == render.EDGE).all(axis=2) & inside).sum())
+
+    smooth = inner_outline_pixels(prism(circle(10, 720), 0, 10))
+    hexagon = inner_outline_pixels(prism(circle(10, 6), 0, 10))
+    assert hexagon - smooth > 60, (hexagon, smooth)  # the hexagon adds two vertical folds
